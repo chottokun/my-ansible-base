@@ -1,0 +1,19 @@
+.venv/
+.vault_pass
+.vault_pass.gpg
+.tmp_vault_pass
+*.pyc
+__pycache__/
+.ansible/
+*.log
+*.retry
+/collections/
+*.sock
+*hosts_local.yml
+
+# Reports (Do not commit actual reports)
+/reports/*
+!/reports/template.md
+!/reports/history_template.md
+
+

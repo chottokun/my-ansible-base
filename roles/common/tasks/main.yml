@@ -1,0 +1,15 @@
+---
+- name: Ensure configuration directory exists
+  ansible.builtin.file:
+    path: /tmp/ansible_managed_dir
+    state: directory
+    mode: '0755'
+
+- name: Deploy test configuration file
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible
+      env: staging
+    dest: /tmp/ansible_managed_dir/config.conf
+    mode: '0644'
+...
