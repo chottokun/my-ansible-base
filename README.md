@@ -1,77 +1,125 @@
-# servers-with-ansible
+# servers-with-ansible (Ansibleによるサーバー管理の学習と検討結果)
 
-Ansibleを用いたサーバー構成管理リポジトリのテンプレートです。
+本リポジトリは、私がAnsibleを用いたサーバーの構成管理を学習・実践するにあたり、安全かつ堅牢な運用を実現するために検討した設計とその結果をまとめたものです。
 
-## 概要
+個人開発やチーム開発で直面しやすい「秘密情報の扱い」「開発環境と本番環境の分離」「構成情報の露出防止（偵察対策）」といった課題に対して、私がどのようなアプローチを検討し、どの設計を採用したかの経緯と結果を記録しています。私のブログにおける技術検証および検討の具体的なコードベースとして位置づけています。
 
-本リポジトリは、AnsibleとAIエージェントによる運用のための構成管理構造を提供します。
-開発者のローカルテスト用インベントリをGit管理外として運用するための仕組み、およびAnsible Vaultを用いたシークレット管理方式を含んでいます。
+---
 
-## ディレクトリ構成
+## 検討した課題と設計上の決定 (Design Decisions)
 
-- `ansible.cfg`: プロジェクト固有のAnsible動作設定ファイル（Pipelining、ファクトキャッシュ設定等）
-- `inventories/`: 各環境（production/staging）のインベントリおよび環境変数定義
-- `roles/`: 再利用可能なタスクを格納するロールディレクトリ
-- `playbooks/`: メインの実行用Playbook
-- `reports/`: サーバーの構成状態および作業履歴を格納するディレクトリ（※レポート実体はGit管理除外）
-- `requirements.yml`: 使用するAnsible Collectionの依存関係・バージョン定義
+### 1. サーバー（検証対象）ごとのローカル実機検証環境の分離
+* **課題**: ローカル環境や検証用実機に対してテスト適用を行いたいが、接続情報（接続先IPやポート）を共有のインベントリファイルに記述してコミットすると、環境ごとの競合やプライベートIPの露出が発生する。
+* **検討と決定**: 
+  本番用・検証用の標準構成を示す `hosts.yml` とは別に、個々の環境に応じた接続先を記述するための **`hosts_local.yml`** を使用する方針を採用しました。このファイルは `.gitignore` に登録されており、Git管理外で各自が自由に編集できます。コマンド実行時に `-i inventories/<env>/hosts_local.yml` のように明示的に指定して実行します。
 
-## クローン後の初期セットアップ
+### 2. 公開リポジトリを前提とした秘密情報の管理 (Ansible Vault)
+* **課題**: リポジトリをGitHubなどの公開（あるいは社内共有）リポジトリに配置する際、パスワードやAPIキーなどの機密情報を安全に管理する必要がある。また、Playbook内に暗号化ブロックを直接埋め込むと、コード全体の可読性が低下し、Pull Request (PR) での差分比較が困難になる。
+* **検討と決定**:
+  Ansible公式ドキュメントで推奨されている **「vars.yml (平文のマッピング定義)」と「vault.yml (暗号化変数)」の2ファイル分離構造** を採用しました。
+  すべての変数名を `vars.yml` に平文で列挙し、値の参照先を `vault.yml` の `vault_` プレフィックス付き変数にマッピングします。これにより、Playbookや変数の構造はプレーンテキストとして容易に検索・レビューでき、暗号化データの変更は `vault.yml` に閉じ込められます。
 
-1. **Python仮想環境の同期**
-   ```bash
-   uv sync
-   ```
-2. **依存コレクションのインストール**
-   ```bash
-   uv run ansible-galaxy collection install -r requirements.yml -p ./collections
-   ```
-3. **ローカル検証用 Vault パスワードファイルの作成**
-   同梱されているテンプレート用パスワードファイルから `.vault_pass` を作成します。
-   ```bash
-   cp .vault_pass.example .vault_pass
-   ```
-4. **ローカル検証用ホスト定義ファイルの作成**
-   継続的な実機テストを行う場合、テンプレート（`hosts.yml`）をコピーして `hosts_local.yml` を作成し、接続先IPなどを記述します。
-   ※ `hosts_local.yml` はGitの追跡から自動的に除外されます。
-   ```bash
-   cp inventories/production/hosts.yml inventories/production/hosts_local.yml
-   # hosts_local.yml の接続情報を実環境に合わせて編集してください。
-   ```
+### 3. パスワードファイルの漏洩防止とCI/CD・本番運用へのスケール
+* **課題**: ローカルでの手軽な検証には平文の `.vault_pass` ファイルが便利だが、本番運用やCI/CDパイプラインの実行環境において、ディスク上に平文パスワードファイルを永続化させるのはセキュリティリスクが高い。
+* **検討と決定**:
+  ローカルの簡易検証用としてテンプレートから `.vault_pass` を作成する手順を提供しつつ、ディスクへの永続化を防ぐために動的パスワードローダースクリプト **`.vault_pass_client.sh`** を導入しました。
+  このスクリプトは、環境変数 `ANSIBLE_VAULT_PASSWORD` が定義されていればそれを最優先で読み込みます。これにより、CI/CD環境ではプラットフォームのSecrets機能から環境変数を介して安全にパスワードを注入でき、ローカルと本番で実行コマンドを変更することなく運用をスケールさせることができます。
 
-## 動作確認コマンド
+### 4. サーバー状態調査レポートの漏洩防止（偵察対策）
+* **課題**: 構築したサーバーの構成情報（インストール済みパッケージ一覧や詳細なIP、ミドルウェアの設定など）や作業ログは、攻撃者に対してシステムの特性を伝える「偵察情報」となり得る。
+* **検討と決定**:
+  実際のサーバー調査レポートおよび作業履歴ログの本体は `.gitignore` でGit管理から除外しました。リポジトリ側には、フォーマットを示すテンプレートファイル（`template.md`、`history_template.md`）のみを管理対象として配置します。
+  また、作業履歴ログはメインレポートに直接追記するのではなく、`reports/history/<hostname>/` 配下に別ファイルとして保存し、メインレポートからはインデックスリンクを張ることで、レポートの肥大化を防ぎつつ、作業履歴のトレーサビリティを確保しています。
 
-- **接続テスト (ping)**:
+---
+
+## ディレクトリ構成と設計意図
+
+```text
+servers-with-ansible/
+├── .agents/                 # AIエージェント用のプロジェクト固有カスタムスキルや構成設定（Git管理対象）
+├── ansible.cfg              # プロジェクト固有のAnsible動作設定（Pipelining、キャッシュ等）
+├── inventories/             # 環境別の変数およびホスト定義（Staging / Production）
+│   └── <environment>/
+│       ├── hosts.yml        # インベントリ定義のテンプレート（Git管理対象）
+│       ├── hosts_local.yml  # 各自のローカル検証用ホスト定義（Git管理除外）
+│       └── group_vars/all/
+│           ├── vars.yml     # 平文の変数定義およびマッピング（Git管理対象）
+│           └── vault.yml    # 暗号化されたシークレット情報（Git管理対象）
+├── roles/                   # 再利用可能なタスクを格納するロール定義
+├── playbooks/               # メインの実行用Playbook
+├── reports/                 # 構成調査レポート（テンプレートのみGit管理、実レポートは除外）
+├── AGENTS.md                # AIエージェントと人間が協調して安全に作業するための運用ルール（Git管理対象）
+├── .vault_pass              # ローカル検証用の平文Vaultパスワード（Git管理除外）
+└── .vault_pass_client.sh    # 環境変数等から動的にパスワードを取得するスクリプト（Git管理対象）
+```
+
+---
+
+## 5. AIエージェント向けカスタムスキル（.agents）の共有
+* **課題**: AIエージェントと協調してPlaybookの作成やデプロイ、監査を行う際、エージェントが従うべきプロジェクト固有の動作手順や検証スクリプトが開発環境ごとに異なると、実行品質にばらつきが生じる。
+* **検討と決定**:
+  本リポジトリでは、AIエージェントに読み込ませるプロジェクト固有のカスタム手順を **`.agents/skills/`** 配下に定義し、Git管理対象としてGitHubで共有するアプローチを採用しました。これにより、リポジトリをクローンした別の環境のAIエージェントも、同一の検証ロジックや適用フロー（例: stagingへのデプロイ確認、ansible-lintの強制など）を「スキル」として実行できるようになり、自動運用の品質が担保されます。
+
+---
+
+## 動作確認と学習用手順
+
+ローカル検証環境での動作確認を行うための基本的な手順です。
+
+### 1. 開発環境の準備
+本リポジトリでは Python パッケージマネージャとして `uv` を使用し、仮想環境の同期を行います。
+```bash
+uv sync
+```
+
+### 2. 依存関係のインストール
+プロジェクトで必要とする Ansible Collection をインストールします。
+```bash
+uv run ansible-galaxy collection install -r requirements.yml -p ./collections
+```
+
+### 3. ローカル検証用 Vault パスワードファイルの作成
+同梱されているダミー用のパスワードファイルからローカル開発用の `.vault_pass` を作成します。
+```bash
+cp .vault_pass.example .vault_pass
+```
+
+### 4. ローカル接続情報の作成
+テンプレートをコピーして、手元の検証環境（Raspberry Piなど）に合わせた `hosts_local.yml` を作成し、接続IPを編集します。
+```bash
+cp inventories/production/hosts.yml inventories/production/hosts_local.yml
+```
+
+### 5. 接続テストおよびPlaybookの実行
+`hosts_local.yml` を明示的に指定して接続テストや Playbook を実行します。
+
+* **接続テスト**:
   ```bash
   uv run ansible -i inventories/production/hosts_local.yml all -m ping
   ```
-- **Playbookの実行 (Check Mode)**:
+* **Playbookのシミュレーション（ドライラン）**:
   ```bash
   uv run ansible-playbook -i inventories/production/hosts_local.yml site.yml --check
   ```
-- **Playbookの実行 (本適用)**:
+* **Playbookの適用**:
   ```bash
   uv run ansible-playbook -i inventories/production/hosts_local.yml site.yml
   ```
 
-## 注意事項
+---
 
-- **本番環境でのインベントリ管理**:
-  ローカル検証用の `hosts_local.yml` はGit管理外となりますが、実際の運用で用いるホスト情報（`hosts.yml`）は、セキュリティ要件に準拠した方法でGit等のバージョン管理下に含めて適切に管理してください。
-- **機密情報の管理**:
-  平文の `.vault_pass` はローカル開発環境での検証に限定して使用してください。実運用環境では、環境変数による動的なインジェクションや暗号化された `.vault_pass.gpg` を利用してください。
+## 今後の検討課題 (Next Steps)
 
-## 共同開発とCI/CD
+本リポジトリの構成からさらに実用性を高めるための、次のステップとしての検討事項です。
 
-- **GitHub/GitLab での共同管理**:
-  暗号化された `vault.yml` は安全にコミット可能です。復号パスワードはリポジトリ外（共有パスワードマネージャーなど）で管理・共有します。
-- **CI/CD連携**:
-  GitHub Actions や GitLab CI などのパイプラインで自動適用を行う際は、プラットフォームの Secrets 機能を用いて環境変数 `ANSIBLE_VAULT_PASSWORD` にパスワードを注入することで、安全に自動実行を行えます。
+1. **外部シークレットマネージャーへの移行**
+   * プロジェクト規模が拡大し、チームメンバーごとの細かな権限管理やアクセス監査ログが必要になった場合、Ansible Vault（静的な共通鍵管理）から HashiCorp Vault や AWS Secrets Manager などの動的な外部シークレットマネージャーへの移行を検討します。
+2. **CI/CDによる自動 Check Mode 実行**
+   * Pull Request が作成された際に、自動的に `ansible-lint` による静的解析と、ステージング環境に対する `--check` 実行による構文・適用シミュレーションを行うパイプラインの導入を検討します。
 
-詳細は [ansible_knowhow.md](ansible_knowhow.md) の「GitHub / GitLab によるチーム共同管理」を参照してください。
+---
 
 ## 関連ドキュメント
-
-- [AGENTS.md](AGENTS.md): AIエージェントおよび開発メンバー間でのセキュリティルールと運用指針。
-- [ansible_knowhow.md](ansible_knowhow.md): 秘密情報の詳細な管理方法、接続情報分離、および作業ログの記録手順。
-
+* [AGENTS.md](AGENTS.md): AIエージェントと人間が協調して安全に作業するための運用ルール
+* [ansible_knowhow.md](ansible_knowhow.md): 秘密情報管理、グループ変数分離、作業ログ記録に関する詳細な技術解説
